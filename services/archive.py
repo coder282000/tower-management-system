@@ -24,6 +24,18 @@ class ArchiveService:
                         "open_incidents": len(node.incidents), "jobs_completed": node.completed}
             await node.send(cloud, node.msg(cloud, "ARCHIVE", snapshot))
             node.coord_msgs += 1
+            dc = node.cfg.get("dfs") or {}
+            if node.dfs.enabled and dc.get("archive_kb"):            # Milestone 12: the snapshot is also stored in TowerFS
+                asyncio.create_task(self._to_dfs(snapshot, dc))
+
+    async def _to_dfs(self, snapshot, dc):
+        node = self.node
+        self.seq = getattr(self, "seq", 0) + 1
+        import json
+        body = json.dumps({**snapshot, "incidents": sorted(node.incidents)})
+        body += "x" * max(0, dc["archive_kb"] * 1024 - len(body))     # the telemetry batch of the interval (synthetic padding = data volume)
+        r = await node.dfs.put(f"/archive/snap-{self.seq}", body, dc.get("archive_rf", 2))
+        node.log.event("dfs_archive", seq=self.seq, ok=r["ok"], lat=r["lat"], kb=dc["archive_kb"])
 
     def on_archive(self, payload):
         self.node.archive.append(payload)
