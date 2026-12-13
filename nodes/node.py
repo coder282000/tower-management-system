@@ -28,6 +28,10 @@ from services.transactions import TransactionService
 from services.store import ObjectStore
 from services.naming import NamingService
 from services.procmgmt import PM_TYPES, ProcessManagement
+from services.rpc import RpcService                      # Milestone 11
+from services.dsm import Dsm
+from services.rest import RestGateway
+from services.dfs import Dfs                           # Milestone 12
 
 
 def load_config(path):
@@ -44,7 +48,7 @@ class Node:
         self.log = EventLog(name, cfg.get("log_dir", "logs"), self.spec.get("clock_skew_s", 0.0),
                             append=cfg.get("log_append", False))   # Milestones 7/8: a relaunched node keeps its earlier log
         lk = cfg["link"]
-        self.link = Link(lk["delay_ms"], lk["jitter_ms"], lk["loss"], cfg["seed"] + self.port)
+        self.link = Link(lk["delay_ms"], lk["jitter_ms"], lk["loss"], cfg["seed"] + self.port, lk.get("bw_kbps", 0))
         self.res = ResourceManager(self.spec["cpu"], self.spec["mem"])
         self.sched = Scheduler(cfg.get("policy", "rr"), cfg.get("quantum", 0.02))
         self.pm = ProcessManager(self)
@@ -73,6 +77,10 @@ class Node:
         self.store = ObjectStore(self)                # Milestone 9: replicated object store (physical resources)
         self.naming = NamingService(self)             # Milestone 9/10: name server (core) and zone servers (managers)
         self.pmgmt = ProcessManagement(self)          # Milestone 10: create / locate / schedule / coordinate / terminate
+        self.rpc = RpcService(self)                   # Milestone 11: server stub + procedure table
+        self.dsm = Dsm(self)                          # Milestone 11: distributed shared state (no-op unless cfg has a "dsm" block)
+        self.rest = RestGateway(self)                 # Milestone 11: REST front door (core only, needs cfg "rest")
+        self.dfs = Dfs(self)                          # Milestone 12: TowerFS (no-op unless cfg has a "dfs" block)
 
     # ---------- plumbing ----------
     def addr(self, name):
@@ -111,6 +119,9 @@ class Node:
         self.store.start()                            # Milestone 9 (no-op unless cfg has an "lrs" block)
         self.naming.start()
         self.pmgmt.start()
+        self.dsm.start()                              # Milestone 11
+        self.dfs.start()                              # Milestone 12
+        await self.rest.start()
         if self.role == "cloud":
             self.feedback.start()
         self.log.event("node_started", role=self.role, tier=self.tier, cpu=self.res.cpu_total, mem=self.res.mem_total)
@@ -168,6 +179,8 @@ class Node:
                     self.ft.escalate("CORRELATED_INCIDENT", incident)
                 elif kind == "RESOLVED":
                     self.ft.escalate("INCIDENT_RESOLVED", incident)
+                if kind in ("OPEN", "RESOLVED"):
+                    asyncio.create_task(self.publish_status(self.name, kind))
             elif tier in ("core", "pool"):
                 await self.send(self.core_name, self.msg(self.core_name, "SENSOR", data))
             elif tier == "integrated":
@@ -181,6 +194,14 @@ class Node:
             else:
                 await self.to_manager("SENSOR", data)
             prev_fault = fault
+
+    async def publish_status(self, site, kind):
+        """Milestone 12 pipeline: an incident opening or closing is published as shared state status/<site> (DSM), so any
+        user or node can read the current state of a tower site."""
+        if not (self.cfg.get("publish_status") and self.dsm.enabled):
+            return
+        r = await self.dsm.write(f"status/{site}", kind)
+        self.log.event("status_write", site=site, state=kind, v=r.get("v"), ok=bool(r.get("ok")))
 
     async def to_manager(self, typ, payload=None):
         """Send to the site's manager. With the fault-tolerance service enabled the acknowledgement is read (health
@@ -226,6 +247,12 @@ class Node:
         self.lc = max(self.lc, m.lc) + 1   # Lamport rule 2: on receive, jump past the sender's clock
         self.log.event("recv", type=t, src=m.sender, id=m.id, transit=time.time() - m.ts, msg_lc=m.lc, lc=self.lc)
         self.ft.on_message(m)
+        if t.startswith("RPC_"):                       # Milestone 11: remote procedure calls
+            return await self.rpc.handle(m)
+        if t.startswith("DSM_"):                       # Milestone 11: distributed shared state
+            return await self.dsm.handle(m)
+        if t == "ECHO":                                # Milestone 11 baseline: a hand-made request/reply, no stub
+            return self.msg(m.sender, "ACK", m.payload)
         if t == "NS_WHO":                              # Milestone 10 broadcast resolution: objects, then processes
             r = await self.store.handle(m)
             if not r.payload.get("found") and self.pmgmt.who(m.payload["name"]):
@@ -327,6 +354,8 @@ class Node:
                     self.ft.escalate("CORRELATED_INCIDENT", incident)
                 elif kind == "RESOLVED" and self.role != "core":
                     self.ft.escalate("INCIDENT_RESOLVED", incident)
+                if kind in ("OPEN", "RESOLVED") and self.role in ("manager", "core"):
+                    asyncio.create_task(self.publish_status(m.sender, kind))
         elif t == "HEARTBEAT":
             self.reports.setdefault(m.sender, {})["seen"] = time.time()
         elif t == "JOB_DONE":
@@ -337,12 +366,14 @@ class Node:
             return self.msg(m.sender, "STATS", {
                 "node": self.name, "role": self.role, "tier": self.tier, "cpu_mean": sum(cpu) / len(cpu),
                 "rss_max_mb": max(rss), "completed": self.completed, "refused": self.pm.refused,
-                "link_sent": self.link.sent, "link_dropped": self.link.dropped, "free": self.res.free(),
+                "link_sent": self.link.sent, "link_dropped": self.link.dropped, "link_bytes": self.link.bytes, "free": self.res.free(),
                 "coord_msgs": self.coord_msgs, "open_incidents": len(self.incidents),
                 "archived": len(self.archive), **(self.election.stats() if self.election else {}), **self.feedback.stats(),
                 **self.tx.stats(), **self.concurrency.stats(), **self.ft.stats(),
                 **(self.store.stats() if self.store.enabled else {}), **(self.naming.stats() if self.naming.enabled else {}),
-                **(self.pmgmt.stats() if self.pmgmt.enabled else {})})
+                **(self.pmgmt.stats() if self.pmgmt.enabled else {}),
+                **self.rpc.stats(), **(self.dsm.stats() if self.dsm.enabled else {}),
+                **(self.dfs.stats() if self.dfs.enabled else {})})
         elif t == "SHUTDOWN":
             self.log.event("shutdown")
             self.stop_event.set()
